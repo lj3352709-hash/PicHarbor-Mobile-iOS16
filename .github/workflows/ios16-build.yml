@@ -142,6 +142,208 @@ jobs:
           if converted != 21:
               raise SystemExit(f'Expected 21 iOS 17 onChange call sites, converted {converted}')
 
+          # Additional fixes discovered by the second GitHub Actions compile.
+          # Executed after the base iOS 16 patch, with root: Path and edit(...) defined.
+          edit('ios/Sources/Features/AssetInformationView.swift',
+              'Map(initialPosition: .region(MKCoordinateRegion(center: location.coordinate, span: MKCoordinateSpan(latitudeDelta: 0.01, longitudeDelta: 0.01)))) { Marker(L10n.text("拍摄位置"), coordinate: location.coordinate) }.frame(height: 180)',
+              'HarborAssetLocationMap(coordinate: location.coordinate, title: L10n.text("拍摄位置")).frame(height: 180)')
+          map_helper = root / 'ios/Sources/Compatibility/HarborAssetLocationMap.swift'
+          map_helper.write_text('''import SwiftUI
+          import MapKit
+
+          /// Retains a photo-location pin and interactive region on iOS 16.
+          struct HarborAssetLocationMap: View {
+              private struct Pin: Identifiable {
+                  let id = 0
+                  let coordinate: CLLocationCoordinate2D
+              }
+              private let pin: Pin
+              private let title: String
+              @State private var region: MKCoordinateRegion
+
+              init(coordinate: CLLocationCoordinate2D, title: String) {
+                  self.pin = Pin(coordinate: coordinate)
+                  self.title = title
+                  self._region = State(initialValue: MKCoordinateRegion(
+                      center: coordinate,
+                      span: MKCoordinateSpan(latitudeDelta: 0.01, longitudeDelta: 0.01)
+                  ))
+              }
+
+              var body: some View {
+                  Map(coordinateRegion: $region, annotationItems: [pin]) { item in
+                      MapMarker(coordinate: item.coordinate)
+                  }
+                  .accessibilityLabel(title)
+              }
+          }
+          ''', encoding='utf-8')
+
+          edit('ios/Sources/Compatibility/HarborUnavailableView.swift',
+              'self.description = description.map(AnyView.init) ?? AnyView(EmptyView())',
+              'self.description = description.map { AnyView($0) } ?? AnyView(EmptyView())')
+
+          edit('ios/Sources/Features/SubscriptionScannerView.swift',
+              '        if let connection = preview.connection, connection.isVideoRotationAngleSupported(90) { connection.videoRotationAngle = 90 }',
+              '''        if let connection = preview.connection {
+                      if #available(iOS 17.0, *) {
+                          if connection.isVideoRotationAngleSupported(90) {
+                              connection.videoRotationAngle = 90
+                          }
+                      } else if connection.isVideoOrientationSupported {
+                          connection.videoOrientation = .portrait
+                      }
+                  }''')
+
+          # SecKey retains the existing non-exportable private key. Only the API's output
+          # encoding changes: Security supplies X9.62 DER; CryptoKit converts to the same
+          # 64-byte r||s wire format already required by the LiveLink protocol.
+          edit('ios/Sources/Core/LiveLinkClient.swift',
+              'SecKeyIsAlgorithmSupported(key, .sign, .ecdsaSignatureMessageRFC4754SHA256)',
+              'SecKeyIsAlgorithmSupported(key, .sign, .ecdsaSignatureMessageX962SHA256)')
+          edit('ios/Sources/Core/LiveLinkClient.swift',
+              '''        guard let data = SecKeyCreateSignature(key, .ecdsaSignatureMessageRFC4754SHA256, Data(message.utf8) as CFData, &error) as Data?,
+                        data.count == 64 else { throw LiveLinkFailure.identity }
+                  return data.base64EncodedString()''',
+              '''        guard let der = SecKeyCreateSignature(key, .ecdsaSignatureMessageX962SHA256, Data(message.utf8) as CFData, &error) as Data? else {
+                      throw LiveLinkFailure.identity
+                  }
+                  let data: Data
+                  do {
+                      data = try P256.Signing.ECDSASignature(derRepresentation: der).rawRepresentation
+                  } catch {
+                      throw LiveLinkFailure.identity
+                  }
+                  guard data.count == 64 else { throw LiveLinkFailure.identity }
+                  return data.base64EncodedString()''')
+          print('iOS 16 map, camera, empty-state, and signature API compatibility applied')
+
+          # PicHarbor iOS 16 proxy compatibility. Execute with root: Path and edit(...).
+          # Accept either the repository root or its ios/ directory; do not run standalone.
+          _proxy_prefix = "ios/" if (root / "ios/Sources/Core/ProxyRouting.swift").is_file() else ""
+
+          def _proxy_edit(relative, old, new):
+              edit(_proxy_prefix + relative, old, new, count=1)
+
+          _proxy_edit("Sources/Core/ProxyRouting.swift", '''        let proxy = ProxyConfigurationForPort.make(port)
+                  configuration.proxyConfigurations = [proxy]
+          ''', '''        if #available(iOS 17.0, *) {
+                      configuration.proxyConfigurations = [ProxyConfigurationForPort.make(port)]
+                  } else {
+                      // Override both schemes with the same static loopback proxy. Do not
+                      // supply PAC, bypass hosts, or a DIRECT alternative. HTTPS still
+                      // uses CONNECT and URLSession's normal end-to-end TLS validation.
+                      // String keys also cover HTTPS keys not exported to Swift on iOS.
+                      configuration.connectionProxyDictionary = [
+                          "HTTPEnable": 1, "HTTPProxy": "127.0.0.1", "HTTPPort": port,
+                          "HTTPSEnable": 1, "HTTPSProxy": "127.0.0.1", "HTTPSPort": port,
+                          "ProxyAutoConfigEnable": 0, "ProxyAutoDiscoveryEnable": 0,
+                          "ExceptionsList": [] as [String], "ExcludeSimpleHostnames": 0
+                      ]
+                  }
+          ''')
+          _proxy_edit("Sources/Core/ProxyRouting.swift", '''enum ProxyConfigurationForPort {
+          ''', '''@available(iOS 17.0, *)
+          enum ProxyConfigurationForPort {
+          ''')
+
+          _proxy_notice = "iOS 16 登录网页不支持应用内代理，只能使用系统网络（系统代理或 VPN；未配置时可能直连）。继续仅授权登录网页使用此路径，不会关闭其他请求的应用内代理。若不接受，请取消并导入已有 gpmc 凭据。"
+          _proxy_continue = "了解风险，使用系统网络登录"
+          _proxy_edit("Sources/Features/GoogleLoginView.swift", '''import WebKit
+
+          ''', '''import WebKit
+
+          private enum GoogleLoginRouting {
+              static var legacyNotice: String {
+                  L10n.text("''' + _proxy_notice + '''")
+              }
+          }
+
+          ''')
+          _proxy_edit("Sources/Features/GoogleLoginView.swift", '''    @ObservedObject private var language = LanguagePreferences.shared
+          ''', '''    @ObservedObject private var language = LanguagePreferences.shared
+              @ObservedObject private var proxy = ProxyManager.shared
+          ''')
+          _proxy_edit("Sources/Features/GoogleLoginView.swift", '''    @State private var proxyPort: Int?
+          ''', '''    @State private var proxyPort: Int?
+              @State private var allowSystemLogin = false
+          ''')
+          _proxy_edit("Sources/Features/GoogleLoginView.swift", '''                if loading { ProgressView(L10n.text("正在加载 Google 登录页面…")).padding() }
+          ''', '''                if #unavailable(iOS 17.0) {
+                              VStack(spacing: 8) {
+                                  Text(GoogleLoginRouting.legacyNotice)
+                                      .font(.footnote).foregroundStyle(.secondary)
+                                  if proxy.preferences.enabled && !allowSystemLogin {
+                                      Button(L10n.text("''' + _proxy_continue + '''")) {
+                                          allowSystemLogin = true
+                                          preparing = true; error = ""; loading = true; attempt = UUID()
+                                      }.accessibilityIdentifier("google.login.systemRoute")
+                                  }
+                              }.padding()
+                          }
+                          if loading { ProgressView(L10n.text("正在加载 Google 登录页面…")).padding() }
+          ''')
+          _proxy_edit("Sources/Features/GoogleLoginView.swift", '''                        Button(L10n.text("重新加载")) { error = ""; loading = true; attempt = UUID() }
+          ''', '''                        Button(L10n.text("重新加载")) { preparing = true; error = ""; loading = true; attempt = UUID() }
+          ''')
+          _proxy_edit("Sources/Features/GoogleLoginView.swift", '''                preparing = true
+                          do { let route = try await ProxyManager.shared.route(); proxyPort = route.0 > 0 ? route.0 : nil; preparing = false }
+                          catch { self.error = error.localizedDescription; loading = false }
+          ''', '''                preparing = true; proxyPort = nil
+                          if #available(iOS 17.0, *) {
+                              do {
+                                  let route = try await proxy.route()
+                                  try Task.checkCancellation()
+                                  proxyPort = route.0 > 0 ? route.0 : nil; preparing = false
+                              } catch { self.error = error.localizedDescription; loading = false }
+                          } else {
+                              // Never silently discard an enabled app proxy. Consent is
+                              // scoped to this sign-in sheet, not persisted preferences.
+                              // Do not probe/start the app proxy to gate a system/VPN page.
+                              loading = false
+                              guard !proxy.preferences.enabled || allowSystemLogin else { return }
+                              loading = true; preparing = false
+                          }
+          ''')
+          _proxy_edit("Sources/Features/GoogleLoginView.swift", '''        if let port { configuration.websiteDataStore.proxyConfigurations = [ProxyConfigurationForPort.make(port)] }
+          ''', '''        if let port {
+                      if #available(iOS 17.0, *) {
+                          configuration.websiteDataStore.proxyConfigurations = [ProxyConfigurationForPort.make(port)]
+                      } else {
+                          // Defense in depth: an unrepresentable requested proxy must not
+                          // turn into an unproxied page load, even if a future caller errs.
+                          let web = WKWebView(frame: .zero, configuration: configuration)
+                          DispatchQueue.main.async { failed(GoogleLoginRouting.legacyNotice) }
+                          return web
+                      }
+                  }
+          ''')
+
+          # Localize the security disclosure, not just the action. L10n maps Cantonese to
+          # zh-Hant-HK; retain the duplicate yue table for consistency with this project.
+          import json as _proxy_json
+          _proxy_translations = {
+              "zh-Hans": (_proxy_notice, _proxy_continue),
+              "en": (
+                  "On iOS 16, this sign-in page cannot use the in-app proxy. It uses the system network (system proxy or VPN; it may connect directly if neither is configured). Continuing authorizes this route only for the sign-in page; other requests keep their in-app proxy. Otherwise, cancel and import existing gpmc credentials.",
+                  "Accept risk and sign in using system network"
+              ),
+              "zh-Hant-HK": (
+                  "iOS 16 登入網頁唔支援應用程式內代理，只能使用系統網絡（系統代理或 VPN；未設定時可能直連）。繼續只授權登入網頁使用呢條路徑，唔會關閉其他請求嘅應用程式內代理。若唔接受，請取消並匯入已有 gpmc 憑據。",
+                  "了解風險，使用系統網絡登入"
+              ),
+          }
+          _proxy_translations["yue-Hant-HK"] = _proxy_translations["zh-Hant-HK"]
+          for _proxy_language, _proxy_values in _proxy_translations.items():
+              _proxy_relative = "Resources/" + _proxy_language + ".lproj/Localizable.strings"
+              _proxy_text = (root / (_proxy_prefix + _proxy_relative)).read_text(encoding="utf-8")
+              _proxy_tail = _proxy_text.splitlines(keepends=True)[-1]
+              _proxy_lines = "".join(
+                  _proxy_json.dumps(key, ensure_ascii=False) + " = " + _proxy_json.dumps(value, ensure_ascii=False) + ";\n"
+                  for key, value in zip((_proxy_notice, _proxy_continue), _proxy_values)
+              )
+              _proxy_edit(_proxy_relative, _proxy_tail, _proxy_tail + "\n" + _proxy_lines)
+
           print(f'iOS 16 compatibility changes applied; converted {converted} onChange call sites')
           PY
 
@@ -160,6 +362,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          set +e
           xcodebuild \
             -project PicHarbor.xcodeproj \
             -scheme PicHarbor \
@@ -170,7 +373,26 @@ jobs:
             clean build \
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
-            CODE_SIGN_IDENTITY=""
+            CODE_SIGN_IDENTITY="" 2>&1 | tee build-ios16.log
+          BUILD_STATUS=${PIPESTATUS[0]}
+          set -e
+          if [ "$BUILD_STATUS" -ne 0 ]; then
+            python3 - <<'PY'
+          from pathlib import Path
+          import os
+          import re
+          lines = Path('build-ios16.log').read_text(errors='replace').splitlines()
+          errors = [line for line in lines if re.search(r'error:|fatal error:|undefined symbols|BUILD FAILED', line, re.I)]
+          text = '\n'.join(errors[-80:]) or '\n'.join(lines[-80:])
+          Path('build-errors.txt').write_text(text + '\n')
+          print('\n=== Build error summary ===\n' + text)
+          summary = os.environ.get('GITHUB_STEP_SUMMARY')
+          if summary:
+              with open(summary, 'a') as output:
+                  output.write('## iOS 16 build errors\n```text\n' + text + '\n```\n')
+          PY
+            exit "$BUILD_STATUS"
+          fi
           APP_PATH=$(python3 - <<'PY'
           from pathlib import Path
           apps = list(Path('build/Build/Products/Release-iphoneos').glob('*.app'))
@@ -184,6 +406,17 @@ jobs:
           cp -R "$APP_PATH" Payload/
           (cd . && zip -qry dist/PicHarbor-iOS16-v2.0.2-beta.1-unsigned.ipa Payload)
           ls -lh dist/*.ipa
+
+      - name: Upload build diagnostics on failure
+        if: ${{ failure() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: PicHarbor-iOS16-build-diagnostics
+          path: |
+            PicHarbor-Mobile-2.0.2-beta.1/ios/build-ios16.log
+            PicHarbor-Mobile-2.0.2-beta.1/ios/build-errors.txt
+          if-no-files-found: ignore
+          retention-days: 7
 
       - name: Upload IPA artifact
         uses: actions/upload-artifact@v4
