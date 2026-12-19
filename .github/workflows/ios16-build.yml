@@ -124,7 +124,25 @@ jobs:
               }
           }
           ''', encoding='utf-8')
-          print('iOS 16 compatibility changes applied')
+          # Convert all legacy-ignored oldValue arguments to iOS 16's one-value onChange.
+          converted = 0
+          for swift_file in root.rglob('*.swift'):
+              source = swift_file.read_text(encoding='utf-8')
+              lines = source.splitlines(keepends=True)
+              updated = []
+              file_converted = 0
+              for line in lines:
+                  if '.onChange(of:' in line and ') { _, ' in line:
+                      line = line.replace(') { _, ', ') { ', 1)
+                      file_converted += 1
+                  updated.append(line)
+              if file_converted:
+                  swift_file.write_text(''.join(updated), encoding='utf-8')
+                  converted += file_converted
+          if converted != 21:
+              raise SystemExit(f'Expected 21 iOS 17 onChange call sites, converted {converted}')
+
+          print(f'iOS 16 compatibility changes applied; converted {converted} onChange call sites')
           PY
 
       - name: Prepare embedded runtimes
