@@ -1,0 +1,176 @@
+name: PicHarbor iOS 16 (TrollStore)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build unsigned iOS 16 IPA
+    runs-on: macos-15
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout this repository
+        uses: actions/checkout@v4
+
+      - name: Select Xcode
+        uses: maxim-lobanov/setup-xcode@v1
+        with:
+          xcode-version: '26.3'
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+
+      - name: Download exact PicHarbor v2.0.2-beta.1 source
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl --fail --location --retry 3 \
+            -o picharbor-source.zip \
+            https://codeload.github.com/Cc-Cece/PicHarbor-Mobile/zip/refs/tags/v2.0.2-beta.1
+          unzip -q picharbor-source.zip
+
+      - name: Apply iOS 16 compatibility changes
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+
+          root = Path('PicHarbor-Mobile-2.0.2-beta.1')
+
+          def edit(relative, old, new, count=1):
+              path = root / relative
+              text = path.read_text(encoding='utf-8')
+              if old not in text:
+                  raise SystemExit(f'Expected text not found in {path}: {old[:80]!r}')
+              text = text.replace(old, new, count)
+              path.write_text(text, encoding='utf-8')
+
+          edit('ios/project.yml', '    iOS: "17.0"', '    iOS: "16.0"')
+          edit('ios/Packages/SelfRefreshKit/Package.swift', '        .iOS(.v17),', '        .iOS(.v16),')
+
+          manager = root / 'ios/Packages/SelfRefreshKit/Sources/SelfRefreshKit/Core/SelfRefreshManager.swift'
+          text = manager.read_text(encoding='utf-8')
+          text = text.replace('#if canImport(AppIntents)\nimport AppIntents\n#endif\n\n', '')
+          marker = '\n#if canImport(AppIntents)\n/// Built-in background iOS Shortcuts'
+          start = text.find(marker)
+          if start < 0:
+              raise SystemExit('The iOS 17 AppIntent block was not found')
+          text = text[:start] + '\n'
+          manager.write_text(text, encoding='utf-8')
+
+          test = root / 'ios/Packages/SelfRefreshKit/Tests/SelfRefreshKitTests/SelfRefreshKitTests.swift'
+          text = test.read_text(encoding='utf-8')
+          text = text.replace(
+              'func testOfficialURLsAndBackgroundShortcutIntent()',
+              'func testOfficialURLsAndShortcutConfiguration()'
+          )
+          intent_assertion = (
+              '        if #available(iOS 17.0, macOS 14.0, *) {\n'
+              '            XCTAssertFalse(SelfRefreshProfileIntent.openAppWhenRun)\n'
+              '        }\n'
+          )
+          if intent_assertion not in text:
+              raise SystemExit('The iOS 17 test assertion was not found')
+          test.write_text(text.replace(intent_assertion, ''), encoding='utf-8')
+
+          for name in [
+              'AssetThumbnail.swift', 'CloudFetchView.swift', 'ActivityView.swift',
+              'LibraryView.swift', 'JobDetailView.swift'
+          ]:
+              edit(f'ios/Sources/Features/{name}', 'ContentUnavailableView', 'HarborUnavailableView', -1)
+
+          helper = root / 'ios/Sources/Compatibility/HarborUnavailableView.swift'
+          helper.parent.mkdir(parents=True, exist_ok=True)
+          helper.write_text('''import SwiftUI
+
+          /// iOS 16-compatible replacement for SwiftUI's iOS 17 ContentUnavailableView.
+          struct HarborUnavailableView: View {
+              private let label: AnyView
+              private let description: AnyView
+              private let actions: AnyView
+
+              init(_ title: String, systemImage: String, description: Text? = nil) {
+                  self.label = AnyView(Label(title, systemImage: systemImage))
+                  self.description = description.map(AnyView.init) ?? AnyView(EmptyView())
+                  self.actions = AnyView(EmptyView())
+              }
+
+              init<LabelContent: View, DescriptionContent: View, ActionsContent: View>(
+                  @ViewBuilder label: () -> LabelContent,
+                  @ViewBuilder description: () -> DescriptionContent,
+                  @ViewBuilder actions: () -> ActionsContent
+              ) {
+                  self.label = AnyView(label())
+                  self.description = AnyView(description())
+                  self.actions = AnyView(actions())
+              }
+
+              var body: some View {
+                  VStack(spacing: 12) {
+                      label.font(.headline).multilineTextAlignment(.center)
+                      description.font(.subheadline).foregroundColor(.secondary).multilineTextAlignment(.center)
+                      actions
+                  }
+                  .frame(maxWidth: .infinity)
+                  .padding(.vertical, 28)
+                  .padding(.horizontal)
+              }
+          }
+          ''', encoding='utf-8')
+          print('iOS 16 compatibility changes applied')
+          PY
+
+      - name: Prepare embedded runtimes
+        working-directory: PicHarbor-Mobile-2.0.2-beta.1/ios
+        shell: bash
+        run: |
+          set -euo pipefail
+          python tools/prepare_python.py
+          python tools/prepare_proxy.py
+          brew install xcodegen
+          xcodegen generate
+
+      - name: Build unsigned IPA
+        working-directory: PicHarbor-Mobile-2.0.2-beta.1/ios
+        shell: bash
+        run: |
+          set -euo pipefail
+          xcodebuild \
+            -project PicHarbor.xcodeproj \
+            -scheme PicHarbor \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build \
+            clean build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY=""
+          APP_PATH=$(python3 - <<'PY'
+          from pathlib import Path
+          apps = list(Path('build/Build/Products/Release-iphoneos').glob('*.app'))
+          if len(apps) != 1:
+              raise SystemExit(f'Expected one app, found {len(apps)}')
+          print(apps[0])
+          PY
+          )
+          rm -rf Payload dist
+          mkdir -p Payload dist
+          cp -R "$APP_PATH" Payload/
+          (cd . && zip -qry dist/PicHarbor-iOS16-v2.0.2-beta.1-unsigned.ipa Payload)
+          ls -lh dist/*.ipa
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: PicHarbor-iOS16-v2.0.2-beta.1
+          path: PicHarbor-Mobile-2.0.2-beta.1/ios/dist/*.ipa
+          if-no-files-found: error
+          retention-days: 14
